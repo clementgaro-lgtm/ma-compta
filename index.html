@@ -148,6 +148,7 @@
   .amount span { font-size: 28px; font-weight: 600; color: var(--muted); }
   .row input[type="date"], .row input[type="text"] { border: 0; background: none; text-align: right; font-size: 17px; outline: none; min-width: 0; flex: 1; }
   .row input[type="date"] { color: var(--accent); -webkit-appearance: none; appearance: none; }
+  .row select { flex: 1; min-width: 0; border: 0; background: none; color: var(--accent); font: inherit; font-size: 17px; text-align: right; text-align-last: right; outline: none; -webkit-appearance: none; appearance: none; cursor: pointer; }
   .error { color: var(--negative); font-size: 14px; margin: 0 16px 12px; }
   .danger-btn { display: block; width: 100%; padding: 14px; margin-top: 12px; border-radius: 12px; background: var(--card); color: var(--negative); font-weight: 500; }
 
@@ -220,8 +221,10 @@
   </div>
   <div class="sheet-body">
     <div class="card">
-      <label class="row"><span>Date</span><input type="date" id="transfer-date"></label>
+      <label class="row"><span>Pour le mois de</span><select id="transfer-month"></select></label>
+      <label class="row"><span>Reçu le</span><input type="date" id="transfer-date"></label>
     </div>
+    <p class="foot" style="margin-top: -10px">Le mois des actes que ce virement paie, même s'il arrive plus tard.</p>
     <label class="field-label" for="transfer-amount">Montant reçu</label>
     <div class="amount">
       <input type="text" id="transfer-amount" inputmode="decimal" autocomplete="off" placeholder="0">
@@ -305,9 +308,6 @@
   function monthLabel(month) {
     return capitalize(parseKey(month + '-01').toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' }));
   }
-  function dayLabel(key) {
-    return capitalize(parseKey(key).toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short' }));
-  }
   function longDate(key) {
     return parseKey(key).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' });
   }
@@ -379,9 +379,16 @@
       };
       if (entry.acts || entry.skipReserve) months[key] = entry;
     }
+    // Un virement paie les actes d'un mois (month), qui peut différer du mois
+    // où il est reçu (date). Les virements saisis avant ce choix gardent le mois de leur date.
     const transfers = (Array.isArray(data.transfers) ? data.transfers : [])
       .filter((t) => t && isDay(t.date) && Number(t.amount) > 0)
-      .map((t) => ({ id: t.id || uid(), date: t.date, amount: round2(Number(t.amount)) }));
+      .map((t) => ({
+        id: t.id || uid(),
+        date: t.date,
+        month: isMonth(t.month) ? t.month : monthOf(t.date),
+        amount: round2(Number(t.amount))
+      }));
     const firstDates = [
       ...Object.keys(data.days || {}).filter(isDay),
       ...Object.values(months).map((m) => m.updated).filter(Boolean),
@@ -465,7 +472,7 @@
   }
 
   function transfersOf(month) {
-    return state.transfers.filter((t) => monthOf(t.date) === month).sort((a, b) => b.date.localeCompare(a.date));
+    return state.transfers.filter((t) => t.month === month).sort((a, b) => b.date.localeCompare(a.date));
   }
 
   function monthSummary(month) {
@@ -484,13 +491,12 @@
 
   // Mois qui ont des actes ou des virements, du plus récent au plus ancien.
   function activeMonths() {
-    const months = new Set(state.transfers.map((t) => monthOf(t.date)));
+    const months = new Set(state.transfers.map((t) => t.month));
     for (const [month, entry] of Object.entries(state.months)) if (entry.acts) months.add(month);
     return [...months].sort().reverse();
   }
 
-  // Cumul jusqu'au mois affiché : un virement arrivé le mois suivant
-  // compense le mois précédent.
+  // Cumul jusqu'au mois affiché, virements rangés au mois qu'ils paient.
   function balanceUntil(month) {
     return activeMonths().filter((m) => m <= month).map(monthSummary)
       .reduce((t, s) => ({ received: t.received + s.received, share: t.share + s.share }), { received: 0, share: 0 });
@@ -542,7 +548,7 @@
     const transferRows = s.transfers.length
       ? s.transfers.map((t) => `
           <button type="button" class="row tap" data-transfer="${t.id}">
-            <span>${dayLabel(t.date)}</span>
+            <span class="main"><span>Reçu le ${longDate(t.date)}</span></span>
             <span class="end"><span class="v">${exact(t.amount)}</span><span class="chev">›</span></span>
           </button>`).join('')
       : `<div class="empty">Aucun virement saisi ${isCurrent ? 'ce mois-ci' : 'ce mois-là'}.</div>`;
@@ -559,7 +565,7 @@
         <div class="row total"><span class="k">${monthGap.k}</span><span class="v">${monthGap.v}</span></div>
         <div class="row"><span class="main"><span>Depuis le début</span><span class="sub">${totalGap.k}</span></span><span class="v">${totalGap.v}</span></div>
       </div>
-      <p class="foot">Les virements sont comparés à ta part des actes. Le cumul reste juste quand un virement arrive le mois suivant.</p>`;
+      <p class="foot">Chaque virement est compté dans le mois qu'il paie, même s'il arrive plus tard, et comparé à ta part des actes de ce mois.</p>`;
     }
 
     $('#screen-month').innerHTML = `
@@ -751,12 +757,21 @@
 
   // ---------- Virements ----------
 
+  // Mois proposés : les 12 derniers, plus tout mois déjà utilisé, du plus récent au plus ancien.
+  function transferMonthOptions(selected) {
+    const current = monthOf(todayKey());
+    const months = new Set([selected, ...activeMonths()]);
+    for (let i = 0; i < 12; i++) months.add(shiftMonth(current, -i));
+    return [...months].filter((m) => m <= current).sort().reverse()
+      .map((m) => `<option value="${m}" ${m === selected ? 'selected' : ''}>${monthLabel(m)}</option>`).join('');
+  }
+
   function openTransfer(id) {
     const transfer = state.transfers.find((t) => t.id === id);
     editingTransfer = transfer ? transfer.id : null;
-    const isCurrent = viewMonth === monthOf(todayKey());
     $('#transfer-title').textContent = transfer ? 'Modifier le virement' : 'Virement reçu';
-    $('#transfer-date').value = transfer ? transfer.date : isCurrent ? todayKey() : viewMonth + '-01';
+    $('#transfer-month').innerHTML = transferMonthOptions(transfer ? transfer.month : viewMonth);
+    $('#transfer-date').value = transfer ? transfer.date : todayKey();
     $('#transfer-date').max = todayKey();
     $('#transfer-amount').value = transfer ? String(transfer.amount).replace('.', ',') : '';
     $('#transfer-delete').hidden = !transfer;
@@ -767,22 +782,24 @@
 
   function saveTransfer() {
     const date = $('#transfer-date').value;
+    const month = $('#transfer-month').value;
     const amount = parseAmount($('#transfer-amount').value);
     const error = $('#transfer-error');
+    if (!isMonth(month)) { error.textContent = 'Choisis le mois que ce virement paie.'; error.hidden = false; return; }
     if (!date) { error.textContent = 'Choisis la date du virement.'; error.hidden = false; return; }
     if (!Number.isFinite(amount) || amount <= 0) { error.textContent = 'Entre le montant reçu, par exemple 4 000 ou 4 000,50.'; error.hidden = false; return; }
     if (editingTransfer) {
-      Object.assign(state.transfers.find((t) => t.id === editingTransfer), { date, amount });
+      Object.assign(state.transfers.find((t) => t.id === editingTransfer), { date, month, amount });
     } else {
-      state.transfers.push({ id: uid(), date, amount });
+      state.transfers.push({ id: uid(), date, month, amount });
     }
     if (!state.startedOn) state.startedOn = todayKey();
     if (!save()) return;
-    viewMonth = monthOf(date);
+    viewMonth = month;
     closeSheets();
     render();
     showTab('month');
-    toast('Virement enregistré');
+    toast(`Virement enregistré · ${monthLabel(month)}`);
   }
 
   function deleteTransfer() {
