@@ -207,6 +207,12 @@
       <span>€</span>
     </div>
     <p class="foot" id="month-note" style="margin: 0 16px 18px"></p>
+    <div class="card">
+      <label class="row">
+        <span class="main"><span>Ta part ce mois-ci</span><span class="sub" id="month-share-note"></span></span>
+        <span class="pct"><input type="text" id="month-share" inputmode="decimal" autocomplete="off"> %</span>
+      </label>
+    </div>
     <p class="error" id="month-error" hidden></p>
     <div class="card" id="month-preview"></div>
     <button type="button" class="primary" data-save-month>Enregistrer</button>
@@ -221,15 +227,14 @@
   </div>
   <div class="sheet-body">
     <div class="card">
-      <label class="row"><span>Pour le mois de</span><select id="transfer-month"></select></label>
       <label class="row"><span>Reçu le</span><input type="date" id="transfer-date"></label>
     </div>
-    <p class="foot" style="margin-top: -10px">Le mois des actes que ce virement paie, même s'il arrive plus tard.</p>
     <label class="field-label" for="transfer-amount">Montant reçu</label>
     <div class="amount">
       <input type="text" id="transfer-amount" inputmode="decimal" autocomplete="off" placeholder="0">
       <span>€</span>
     </div>
+    <p class="foot" id="transfer-preview" style="margin: 0 16px 12px"></p>
     <p class="error" id="transfer-error" hidden></p>
     <button type="button" class="primary" data-save-transfer>Enregistrer</button>
     <button type="button" class="danger-btn" id="transfer-delete" hidden>Supprimer ce virement</button>
@@ -262,6 +267,21 @@
     <p class="foot" id="charge-preview" style="margin-top: -6px"></p>
     <button type="button" class="primary" data-save-charge>Enregistrer</button>
     <button type="button" class="danger-btn" id="charge-delete" hidden>Supprimer cette charge</button>
+  </div>
+</div>
+
+<div class="sheet" id="sheet-month-charges" role="dialog" aria-modal="true" aria-labelledby="month-charges-title" hidden>
+  <div class="sheet-bar">
+    <button type="button" class="link" data-close>Annuler</button>
+    <h2 id="month-charges-title">Charges du mois</h2>
+    <button type="button" class="link strong" data-save-month-charges>Enregistrer</button>
+  </div>
+  <div class="sheet-body">
+    <h3 class="field-label" id="month-charges-month" style="font-weight: 400"></h3>
+    <div class="card" id="month-charges-list"></div>
+    <p class="foot">Décoche une charge que tu n'as pas eue ce mois-là. Les autres mois ne changent pas. Pour changer un montant ou ajouter une charge : Réglages.</p>
+    <div class="card"><div class="row total"><span class="k">Charges du mois</span><span class="v" id="month-charges-total"></span></div></div>
+    <button type="button" class="primary" data-save-month-charges>Enregistrer</button>
   </div>
 </div>
 
@@ -367,6 +387,14 @@
     return months;
   }
 
+  const isRate = (v) => typeof v === 'number' && v >= 0 && v <= 100;
+
+  // Un mois n'est gardé que s'il porte une saisie : actes, mise de côté coupée,
+  // charges décochées ou part différente du réglage général.
+  function hasContent(entry) {
+    return Boolean(entry.acts || entry.skipReserve || entry.skipCharges.length || entry.share !== null);
+  }
+
   function normalize(data) {
     const source = data.months && typeof data.months === 'object' ? data.months : monthsFromDays(data.days);
     const months = {};
@@ -375,38 +403,57 @@
       const entry = {
         acts: Number(value.acts) > 0 ? round2(Number(value.acts)) : 0,
         updated: isDay(value.updated) ? value.updated : null,
-        skipReserve: Boolean(value.skipReserve)
+        skipReserve: Boolean(value.skipReserve),
+        skipCharges: Array.isArray(value.skipCharges) ? value.skipCharges.filter((id) => typeof id === 'string') : [],
+        share: isRate(value.share) ? value.share : null
       };
-      if (entry.acts || entry.skipReserve) months[key] = entry;
+      if (hasContent(entry)) months[key] = entry;
     }
-    // Un virement paie les actes d'un mois (month), qui peut différer du mois
-    // où il est reçu (date). Les virements saisis avant ce choix gardent le mois de leur date.
+    // Les virements ne sont plus rangés à la main dans un mois : ils comblent
+    // d'eux-mêmes ce qui reste à recevoir, du mois le plus ancien au plus récent.
     const transfers = (Array.isArray(data.transfers) ? data.transfers : [])
       .filter((t) => t && isDay(t.date) && Number(t.amount) > 0)
-      .map((t) => ({
-        id: t.id || uid(),
-        date: t.date,
-        month: isMonth(t.month) ? t.month : monthOf(t.date),
-        amount: round2(Number(t.amount))
-      }));
+      .map((t) => ({ id: t.id || uid(), date: t.date, amount: round2(Number(t.amount)) }));
     const firstDates = [
       ...Object.keys(data.days || {}).filter(isDay),
       ...Object.values(months).map((m) => m.updated).filter(Boolean),
       ...transfers.map((t) => t.date)
     ].sort();
+    const charges = data.charges.map((c) => ({
+      id: c.id || uid(),
+      name: String(c.name || 'Charge'),
+      amount: Number(c.amount) || 0,
+      freq: FREQ[c.freq] ? c.freq : 'month',
+      shared: Boolean(c.shared)
+    }));
+    // Un mois clos garde la liste de ses charges, pour pouvoir en décocher une après coup.
+    // Les mois clos avant cette version la reprennent si leurs charges sont celles d'aujourd'hui.
+    const todayList = chargeList(charges);
+    const todayTotal = todayList.reduce((sum, c) => sum + c.monthly, 0);
+    const closedMonths = {};
+    for (const [key, p] of Object.entries(data.closedMonths && typeof data.closedMonths === 'object' ? data.closedMonths : {})) {
+      if (!isMonth(key) || !p || typeof p !== 'object') continue;
+      const closed = {
+        share: isRate(p.share) ? p.share : data.settings.share,
+        reserve: isRate(p.reserve) ? p.reserve : data.settings.reserve,
+        charges: Number(p.charges) || 0
+      };
+      if (Array.isArray(p.chargeList)) {
+        closed.chargeList = p.chargeList
+          .filter((c) => c && typeof c.id === 'string' && Number.isFinite(Number(c.monthly)))
+          .map((c) => ({ id: c.id, name: String(c.name || 'Charge'), monthly: Number(c.monthly) }));
+      } else if (Math.abs(todayTotal - closed.charges) < 0.01) {
+        closed.chargeList = todayList;
+      }
+      closedMonths[key] = closed;
+    }
     return {
-      version: 2,
+      version: 3,
       settings: { share: data.settings.share, reserve: data.settings.reserve },
-      charges: data.charges.map((c) => ({
-        id: c.id || uid(),
-        name: String(c.name || 'Charge'),
-        amount: Number(c.amount) || 0,
-        freq: FREQ[c.freq] ? c.freq : 'month',
-        shared: Boolean(c.shared)
-      })),
+      charges,
       months,
       transfers,
-      closedMonths: data.closedMonths && typeof data.closedMonths === 'object' ? data.closedMonths : {},
+      closedMonths,
       startedOn: isDay(data.startedOn) ? data.startedOn : firstDates[0] || null,
       lastBackup: data.lastBackup || null
     };
@@ -431,12 +478,12 @@
   }
 
   function monthEntry(month) {
-    return state.months[month] || { acts: 0, updated: null, skipReserve: false };
+    return state.months[month] || { acts: 0, updated: null, skipReserve: false, skipCharges: [], share: null };
   }
 
   function setMonthEntry(month, changes) {
     const entry = { ...monthEntry(month), ...changes };
-    if (entry.acts || entry.skipReserve) state.months[month] = entry;
+    if (hasContent(entry)) state.months[month] = entry;
     else delete state.months[month];
   }
 
@@ -444,8 +491,28 @@
 
   function chargeMonthly(c) { return c.amount / FREQ[c.freq].divisor * (c.shared ? 0.5 : 1); }
   function chargesMonthly() { return state.charges.reduce((sum, c) => sum + chargeMonthly(c), 0); }
+  function chargeList(charges) {
+    return charges.filter((c) => c.amount > 0).map((c) => ({ id: c.id, name: c.name, monthly: chargeMonthly(c) }));
+  }
   function currentParams() {
-    return { share: state.settings.share, reserve: state.settings.reserve, charges: chargesMonthly() };
+    return { share: state.settings.share, reserve: state.settings.reserve, charges: chargesMonthly(), chargeList: chargeList(state.charges) };
+  }
+
+  // Taux et charges d'un mois : ceux figés à sa clôture (ou ceux d'aujourd'hui),
+  // corrigés par ce qu'elle a changé pour ce mois-là (part, charges décochées).
+  function monthParams(month) {
+    const base = state.closedMonths[month] || currentParams();
+    const entry = monthEntry(month);
+    const list = base.chargeList || null;
+    const skip = new Set(entry.skipCharges);
+    return {
+      share: entry.share !== null ? entry.share : base.share,
+      baseShare: base.share,
+      reserve: base.reserve,
+      charges: list ? list.filter((c) => !skip.has(c.id)).reduce((sum, c) => sum + c.monthly, 0) : base.charges,
+      chargeList: list,
+      skippedCharges: list ? list.filter((c) => skip.has(c.id)) : []
+    };
   }
 
   // Un mois terminé garde les taux et les charges en vigueur à sa clôture,
@@ -471,42 +538,93 @@
     return { share, reserve, net: share - reserve, keepRate: params.share / 100 * (1 - reserveRate / 100) };
   }
 
-  function transfersOf(month) {
-    return state.transfers.filter((t) => t.month === month).sort((a, b) => b.date.localeCompare(a.date));
+  function monthShare(month) {
+    return round2(monthEntry(month).acts * monthParams(month).share / 100);
   }
 
-  function monthSummary(month) {
-    const params = state.closedMonths[month] || currentParams();
+  // Répartition des virements : pris dans l'ordre où ils sont reçus, chacun complète
+  // d'abord ce qui reste à recevoir sur le mois le plus ancien, puis passe au suivant.
+  // Ce qui dépasse toutes les parts connues est une avance, reprise par les mois suivants.
+  function allocation(transfers = state.transfers) {
+    const months = Object.keys(state.months).filter((m) => state.months[m].acts).sort()
+      .map((month) => ({ month, share: monthShare(month), covered: 0, parts: [] }));
+    const byMonth = {};
+    for (const m of months) byMonth[m.month] = m;
+    const byTransfer = {};
+    let i = 0;
+    let advance = 0;
+    for (const t of [...transfers].sort((a, b) => a.date.localeCompare(b.date))) {
+      let left = t.amount;
+      const parts = [];
+      while (left > 0 && i < months.length) {
+        const m = months[i];
+        const need = round2(m.share - m.covered);
+        if (need <= 0) { i++; continue; }
+        const take = Math.min(need, left);
+        m.covered = round2(m.covered + take);
+        m.parts.push({ id: t.id, date: t.date, amount: take });
+        parts.push({ month: m.month, amount: take });
+        left = round2(left - take);
+      }
+      byTransfer[t.id] = { parts, advance: left };
+      advance = round2(advance + left);
+    }
+    return { months: byMonth, transfers: byTransfer, advance };
+  }
+
+  function transfersReceivedIn(month) {
+    return state.transfers.filter((t) => monthOf(t.date) === month).sort((a, b) => b.date.localeCompare(a.date));
+  }
+
+  function monthSummary(month, alloc = allocation()) {
+    const params = monthParams(month);
     const entry = monthEntry(month);
     const b = breakdown(entry.acts, params, entry.skipReserve);
+    const chargesSet = params.chargeList ? params.chargeList.length > 0 : params.charges > 0;
     const available = b.net - params.charges;
-    const coverage = params.charges > 0 ? b.net / params.charges : null;
+    const coverage = params.charges > 0 ? b.net / params.charges : (chargesSet ? Infinity : null);
     const missing = params.charges - b.net;
     const actsNeeded = missing > 0 && b.keepRate > 0 ? Math.ceil(missing / b.keepRate / 10) * 10 : 0;
-    const transfers = transfersOf(month);
-    const received = transfers.reduce((sum, t) => sum + t.amount, 0);
+    const paid = alloc.months[month] || { covered: 0, parts: [] };
     const skipped = entry.skipReserve ? b.share * params.reserve / 100 : 0;
-    return { month, params, ...entry, ...b, available, coverage, actsNeeded, transfers, received, skipped };
+    return {
+      month, params, ...entry, ...b, chargesSet, available, coverage, actsNeeded, skipped,
+      transfers: transfersReceivedIn(month), received: paid.covered, paidBy: paid.parts
+    };
   }
 
-  // Mois qui ont des actes ou des virements, du plus récent au plus ancien.
+  // Mois qui ont des actes ou des virements reçus, du plus récent au plus ancien.
   function activeMonths() {
-    const months = new Set(state.transfers.map((t) => t.month));
+    const months = new Set(state.transfers.map((t) => monthOf(t.date)));
     for (const [month, entry] of Object.entries(state.months)) if (entry.acts) months.add(month);
     return [...months].sort().reverse();
   }
 
-  // Cumul jusqu'au mois affiché, virements rangés au mois qu'ils paient.
-  function balanceUntil(month) {
-    return activeMonths().filter((m) => m <= month).map(monthSummary)
-      .reduce((t, s) => ({ received: t.received + s.received, share: t.share + s.share }), { received: 0, share: 0 });
-  }
+  function totalReceived() { return state.transfers.reduce((sum, t) => sum + t.amount, 0); }
 
   function gap(received, share) {
     const diff = Math.round(received - share);
-    if (diff > 0) return { k: 'Reçu en plus de ta part', v: '+' + money(diff) };
+    if (diff > 0) return { k: 'Reçu en avance', v: '+' + money(diff) };
     if (diff < 0) return { k: 'Reste à recevoir', v: money(-diff) };
     return { k: 'Virements à jour', v: money(0) };
+  }
+
+  function monthName(month, withYear) {
+    const opts = withYear ? { month: 'long', year: 'numeric' } : { month: 'long' };
+    return parseKey(month + '-01').toLocaleDateString('fr-FR', opts);
+  }
+  function shortDate(key) {
+    return parseKey(key).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' });
+  }
+
+  // « Pour octobre » ou « Pour octobre 1 200 € · novembre 800 € · 300 € d'avance »
+  function splitText(split, refYear) {
+    const name = (m) => monthName(m, m.slice(0, 4) !== refYear);
+    if (!split.parts.length) return split.advance ? 'En avance, pour les mois suivants' : '';
+    if (split.parts.length === 1 && !split.advance) return `Pour ${name(split.parts[0].month)}`;
+    const bits = split.parts.map((p) => `${name(p.month)} ${exact(p.amount)}`);
+    if (split.advance) bits.push(`${exact(split.advance)} d'avance`);
+    return bits.length ? 'Pour ' + bits.join(' · ') : '';
   }
 
   // ---------- Affichage ----------
@@ -527,9 +645,10 @@
   }
 
   function renderMonth() {
-    const s = monthSummary(viewMonth);
+    const alloc = allocation();
+    const s = monthSummary(viewMonth, alloc);
     const isCurrent = viewMonth === monthOf(todayKey());
-    const chargesSet = s.params.charges > 0;
+    const chargesSet = s.chargesSet;
     let coverageHtml = '';
     if (!chargesSet) {
       coverageHtml = `<div class="hint">Renseigne tes charges pour voir ce qu'il te reste. <button type="button" class="hint-btn" data-goto="settings">Réglages</button></div>`;
@@ -545,28 +664,44 @@
           : `Encore ${money(s.actsNeeded)} d'actes pour les couvrir`}</div>`;
     }
 
+    const year = viewMonth.slice(0, 4);
     const transferRows = s.transfers.length
       ? s.transfers.map((t) => `
           <button type="button" class="row tap" data-transfer="${t.id}">
-            <span class="main"><span>Reçu le ${longDate(t.date)}</span></span>
+            <span class="main"><span>Reçu le ${longDate(t.date)}</span><span class="sub">${splitText(alloc.transfers[t.id], year)}</span></span>
             <span class="end"><span class="v">${exact(t.amount)}</span><span class="chev">›</span></span>
           </button>`).join('')
-      : `<div class="empty">Aucun virement saisi ${isCurrent ? 'ce mois-ci' : 'ce mois-là'}.</div>`;
+      : `<div class="empty">Aucun virement reçu ${isCurrent ? 'ce mois-ci' : 'ce mois-là'}.</div>`;
 
     let gapHtml = '';
     if (state.transfers.length) {
-      const monthGap = gap(s.received, s.share);
-      const total = balanceUntil(viewMonth);
-      const totalGap = gap(total.received, total.share);
+      const remaining = Math.round(s.share - s.received);
+      const totalGap = gap(totalReceived(), activeMonths().reduce((sum, m) => sum + monthShare(m), 0));
+      const dates = s.paidBy.map((p) => 'du ' + shortDate(p.date));
+      const paidBy = dates.length > 3 ? `${dates.length} virements`
+        : dates.length > 1 ? `Virements ${dates.slice(0, -1).join(', ')} et ${dates[dates.length - 1]}`
+        : dates.length ? `Virement ${dates[0]}` : '';
+      const name = monthName(viewMonth);
       gapHtml = `
+      <h2 class="section">Ta part ${/^[aeiouy]/i.test(name) ? "d'" : 'de '}${name}</h2>
       <div class="card">
-        <div class="row"><span class="k">Virements reçus</span><span class="v">${money(s.received)}</span></div>
         <div class="row"><span class="k">Ta part du mois</span><span class="v">${money(s.share)}</span></div>
-        <div class="row total"><span class="k">${monthGap.k}</span><span class="v">${monthGap.v}</span></div>
-        <div class="row"><span class="main"><span>Depuis le début</span><span class="sub">${totalGap.k}</span></span><span class="v">${totalGap.v}</span></div>
+        <div class="row"><span class="main"><span class="k">Déjà reçu pour ce mois</span>${paidBy ? `<span class="sub">${paidBy}</span>` : ''}</span><span class="v">${money(s.received)}</span></div>
+        <div class="row total"><span class="main"><span class="k">Reste à recevoir</span>${remaining > 0 ? '' : '<span class="sub">Part reçue en entier</span>'}</span><span class="v">${money(Math.max(0, remaining))}</span></div>
+        <div class="row"><span class="main"><span>Depuis le début, à ce jour</span><span class="sub">${totalGap.k}</span></span><span class="v">${totalGap.v}</span></div>
       </div>
-      <p class="foot">Chaque virement est compté dans le mois qu'il paie, même s'il arrive plus tard, et comparé à ta part des actes de ce mois.</p>`;
+      <p class="foot">Chaque virement complète d'abord ce qui reste à recevoir sur les mois précédents, puis passe au mois suivant. Ce qui dépasse est gardé en avance pour les mois d'après.</p>`;
     }
+
+    const p = s.params;
+    const shareChanged = p.share !== p.baseShare;
+    const skippedNames = p.skippedCharges.map((c) => escapeHtml(c.name)).join(', ');
+    const chargesRow = p.chargeList
+      ? `<button type="button" class="row tap" data-month-charges>
+          <span class="main"><span class="k">Charges fixes</span>${skippedNames ? `<span class="sub">Sans ${skippedNames}</span>` : ''}</span>
+          <span class="end"><span class="v">${minus(p.charges)}</span><span class="chev">›</span></span>
+        </button>`
+      : `<div class="row"><span class="k">Charges fixes</span><span class="v">${minus(p.charges)}</span></div>`;
 
     $('#screen-month').innerHTML = `
       <div class="topbar">
@@ -583,16 +718,19 @@
       </div>
       <div class="card">
         <div class="row"><span class="main"><span class="k">Actes réalisés</span>${s.updated ? `<span class="sub">Total au ${longDate(s.updated)}</span>` : ''}</span><span class="v">${money(s.acts)}</span></div>
-        <div class="row"><span class="k">Ta part (${percent(s.params.share)} %)</span><span class="v">${money(s.share)}</span></div>
+        <button type="button" class="row tap" data-edit-month="share">
+          <span class="main"><span class="k">Ta part (${percent(p.share)} %)</span>${shareChanged ? `<span class="sub">Ce mois-ci · au lieu de ${percent(p.baseShare)}&nbsp;%</span>` : ''}</span>
+          <span class="end"><span class="v">${money(s.share)}</span><span class="chev">›</span></span>
+        </button>
         <div class="row">
-          <span class="k">${s.skipReserve ? 'Pas de mise de côté' : `Mise de côté (${percent(s.params.reserve)} %)`}</span>
+          <span class="k">${s.skipReserve ? 'Pas de mise de côté' : `Mise de côté (${percent(p.reserve)} %)`}</span>
           <span class="end"><span class="v">${minus(s.reserve)}</span><input type="checkbox" class="switch" data-reserve-toggle aria-label="Mettre de côté ce mois-ci" ${s.skipReserve ? '' : 'checked'}></span>
         </div>
-        <div class="row"><span class="k">Charges fixes</span><span class="v">${minus(s.params.charges)}</span></div>
+        ${chargesRow}
         <div class="row total"><span class="k">Disponible</span><span class="v">${money(s.available)}</span></div>
       </div>
       ${s.skipped ? `<p class="foot">Ce mois-ci, ${money(s.skipped)} ne sont pas mis de côté. L'URSSAF, la CARCDSF et l'impôt restent dus.</p>` : ''}
-      <h2 class="section">Virements reçus</h2>
+      <h2 class="section">Virements reçus en ${monthName(viewMonth)}</h2>
       <div class="card">
         ${transferRows}
         <button type="button" class="row tap" data-add-transfer><span class="add">Ajouter un virement</span></button>
@@ -601,20 +739,24 @@
   }
 
   function renderHistory() {
-    const summaries = activeMonths().map(monthSummary);
+    const alloc = allocation();
+    const summaries = activeMonths().map((m) => monthSummary(m, alloc));
     const totals = summaries.reduce((t, s) => ({
-      acts: t.acts + s.acts, share: t.share + s.share, reserve: t.reserve + s.reserve,
-      skipped: t.skipped + s.skipped, received: t.received + s.received
-    }), { acts: 0, share: 0, reserve: 0, skipped: 0, received: 0 });
+      acts: t.acts + s.acts, share: t.share + s.share, reserve: t.reserve + s.reserve, skipped: t.skipped + s.skipped
+    }), { acts: 0, share: 0, reserve: 0, skipped: 0 });
+    totals.received = totalReceived();
     const balance = gap(totals.received, totals.share);
 
     const monthRows = summaries.length
-      ? summaries.map((s) => `
+      ? summaries.map((s) => {
+          const remaining = Math.round(s.share - s.received);
+          return `
           <button type="button" class="row tap" data-open-month="${s.month}">
             <span class="main"><span class="name">${monthLabel(s.month)}</span>
-              <span class="sub">actes ${money(s.acts)} · part ${money(s.share)}</span></span>
+              <span class="sub">actes ${money(s.acts)} · part ${money(s.share)}${state.transfers.length && remaining > 0 ? ` · reste ${money(remaining)}` : ''}</span></span>
             <span class="end"><span class="v" style="color:${s.available < 0 ? 'var(--negative)' : 'var(--accent)'}">${money(s.available)}</span><span class="chev">›</span></span>
-          </button>`).join('')
+          </button>`;
+        }).join('')
       : `<div class="empty">Les mois apparaîtront ici dès ta première saisie.</div>`;
 
     $('#screen-history').innerHTML = `
@@ -659,13 +801,13 @@
         <label class="row"><span>Ta part</span><span class="pct"><input type="text" inputmode="decimal" data-setting="share" value="${percent(state.settings.share)}"> %</span></label>
         <label class="row"><span>Mise de côté</span><span class="pct"><input type="text" inputmode="decimal" data-setting="reserve" value="${percent(state.settings.reserve)}"> %</span></label>
       </div>
-      <p class="foot">La mise de côté couvre l'URSSAF, la CARCDSF et l'impôt. Ne les ajoute pas dans les charges. Tu peux la couper pour un mois depuis l'écran Mois.</p>
+      <p class="foot">Ta part s'applique à tous les mois. Si un mois est différent, change-la pour ce mois seulement depuis l'écran Mois. La mise de côté couvre l'URSSAF, la CARCDSF et l'impôt : ne les ajoute pas dans les charges. Tu peux la couper pour un mois depuis l'écran Mois.</p>
       <h2 class="section">Charges · ${money(chargesMonthly())} par mois</h2>
       <div class="card">
         ${chargeRows}
         <button type="button" class="row tap" data-new-charge><span class="add">Ajouter une charge</span></button>
       </div>
-      <p class="foot">Le montant à droite est ce que la charge te coûte par mois.</p>
+      <p class="foot">Le montant à droite est ce que la charge te coûte par mois. Pour retirer une charge d'un seul mois, décoche-la depuis l'écran Mois.</p>
       <h2 class="section">Copie de secours</h2>
       <div class="card">
         <button type="button" class="row tap" data-backup><span class="add">Faire une copie de secours</span></button>
@@ -711,35 +853,50 @@
 
   // ---------- Total du mois ----------
 
-  function openMonth() {
+  function openMonth(focus) {
     const entry = monthEntry(viewMonth);
+    const params = monthParams(viewMonth);
     $('#month-title').textContent = monthLabel(viewMonth);
     $('#month-amount').value = entry.acts ? String(entry.acts).replace('.', ',') : '';
     $('#month-note').textContent = entry.updated
       ? `Dernière mise à jour le ${longDate(entry.updated)}. Le nouveau total remplace l'ancien.`
       : "Recopie le total de l'Excel du cabinet. Tu pourras le mettre à jour quand tu veux.";
+    $('#month-share').value = percent(params.share);
+    $('#month-share-note').textContent = `Réglage général : ${percent(params.baseShare)} %. Change-la ici si ce mois est différent.`;
     $('#month-error').hidden = true;
     updateMonthPreview();
     openSheet('#sheet-month');
-    $('#month-amount').focus();
-    $('#month-amount').select();
+    const field = focus === 'share' ? $('#month-share') : $('#month-amount');
+    field.focus();
+    field.select();
+  }
+
+  // Part saisie pour ce mois : NaN si elle n'est pas un pourcentage valable.
+  function readMonthShare() {
+    const value = parseAmount($('#month-share').value);
+    return Number.isFinite(value) && value <= 100 ? value : NaN;
   }
 
   function updateMonthPreview() {
     const acts = parseAmount($('#month-amount').value);
     const s = monthSummary(viewMonth);
-    const b = breakdown(Number.isFinite(acts) ? acts : 0, s.params, s.skipReserve);
+    const share = readMonthShare();
+    const params = { ...s.params, share: Number.isFinite(share) ? share : s.params.share };
+    const b = breakdown(Number.isFinite(acts) ? acts : 0, params, s.skipReserve);
     $('#month-preview').innerHTML = `
-      <div class="row"><span class="k">Ta part (${percent(s.params.share)} %)</span><span class="v">${money(b.share)}</span></div>
+      <div class="row"><span class="k">Ta part (${percent(params.share)} %)</span><span class="v">${money(b.share)}</span></div>
       <div class="row"><span class="k">${s.skipReserve ? 'Pas de mise de côté' : 'À mettre de côté'}</span><span class="v">${minus(b.reserve)}</span></div>
       <div class="row total"><span class="k">Pour toi, avant charges</span><span class="v">${money(b.net)}</span></div>`;
   }
 
   function saveMonth() {
     const acts = parseAmount($('#month-amount').value);
+    const share = readMonthShare();
     const error = $('#month-error');
     if (!Number.isFinite(acts)) { error.textContent = 'Entre le total des actes du mois, par exemple 8 450 ou 8 450,50.'; error.hidden = false; return; }
-    setMonthEntry(viewMonth, { acts, updated: todayKey() });
+    if (!Number.isFinite(share)) { error.textContent = 'Entre ta part du mois en pourcentage, entre 0 et 100.'; error.hidden = false; return; }
+    // Une part égale au réglage général n'est pas retenue : le mois suit le réglage.
+    setMonthEntry(viewMonth, { acts, updated: todayKey(), share: share === monthParams(viewMonth).baseShare ? null : share });
     if (!state.startedOn) state.startedOn = todayKey();
     closePastMonths();
     if (!save()) return;
@@ -757,49 +914,92 @@
 
   // ---------- Virements ----------
 
-  // Mois proposés : les 12 derniers, plus tout mois déjà utilisé, du plus récent au plus ancien.
-  function transferMonthOptions(selected) {
-    const current = monthOf(todayKey());
-    const months = new Set([selected, ...activeMonths()]);
-    for (let i = 0; i < 12; i++) months.add(shiftMonth(current, -i));
-    return [...months].filter((m) => m <= current).sort().reverse()
-      .map((m) => `<option value="${m}" ${m === selected ? 'selected' : ''}>${monthLabel(m)}</option>`).join('');
-  }
-
   function openTransfer(id) {
     const transfer = state.transfers.find((t) => t.id === id);
     editingTransfer = transfer ? transfer.id : null;
     $('#transfer-title').textContent = transfer ? 'Modifier le virement' : 'Virement reçu';
-    $('#transfer-month').innerHTML = transferMonthOptions(transfer ? transfer.month : viewMonth);
     $('#transfer-date').value = transfer ? transfer.date : todayKey();
     $('#transfer-date').max = todayKey();
     $('#transfer-amount').value = transfer ? String(transfer.amount).replace('.', ',') : '';
     $('#transfer-delete').hidden = !transfer;
     $('#transfer-error').hidden = true;
+    updateTransferPreview();
     openSheet('#sheet-transfer');
     $('#transfer-amount').focus();
   }
 
+  // Avant d'enregistrer, montre où ira l'argent : quel mois il complète, puis les suivants.
+  function updateTransferPreview() {
+    const date = $('#transfer-date').value;
+    const amount = parseAmount($('#transfer-amount').value);
+    const el = $('#transfer-preview');
+    if (!isDay(date) || !Number.isFinite(amount) || amount <= 0) {
+      el.textContent = "Il complète d'abord ce qui reste à recevoir sur les mois précédents, puis passe au mois suivant.";
+      return;
+    }
+    const others = state.transfers.filter((t) => t.id !== editingTransfer);
+    const candidate = { id: editingTransfer || 'preview', date, amount };
+    const split = allocation([...others, candidate]).transfers[candidate.id];
+    const name = (m) => monthName(m, m.slice(0, 4) !== date.slice(0, 4));
+    const bits = split.parts.map((p, i) => `${i ? 'puis ' : ''}${exact(p.amount)} pour ${name(p.month)}`);
+    if (split.advance) bits.push(`${split.parts.length ? 'et ' : ''}${exact(split.advance)} d'avance pour les mois suivants`);
+    el.textContent = split.parts.length
+      ? `Ce virement ira : ${bits.join(', ')}.`
+      : `Ta part est déjà reçue en entier : ce virement sera gardé en avance pour les mois suivants.`;
+  }
+
   function saveTransfer() {
     const date = $('#transfer-date').value;
-    const month = $('#transfer-month').value;
     const amount = parseAmount($('#transfer-amount').value);
     const error = $('#transfer-error');
-    if (!isMonth(month)) { error.textContent = 'Choisis le mois que ce virement paie.'; error.hidden = false; return; }
     if (!date) { error.textContent = 'Choisis la date du virement.'; error.hidden = false; return; }
     if (!Number.isFinite(amount) || amount <= 0) { error.textContent = 'Entre le montant reçu, par exemple 4 000 ou 4 000,50.'; error.hidden = false; return; }
     if (editingTransfer) {
-      Object.assign(state.transfers.find((t) => t.id === editingTransfer), { date, month, amount });
+      Object.assign(state.transfers.find((t) => t.id === editingTransfer), { date, amount });
     } else {
-      state.transfers.push({ id: uid(), date, month, amount });
+      state.transfers.push({ id: uid(), date, amount });
     }
     if (!state.startedOn) state.startedOn = todayKey();
     if (!save()) return;
-    viewMonth = month;
+    viewMonth = monthOf(date);
     closeSheets();
     render();
     showTab('month');
-    toast(`Virement enregistré · ${monthLabel(month)}`);
+    toast('Virement enregistré');
+  }
+
+  // ---------- Charges d'un mois ----------
+
+  function openMonthCharges() {
+    const params = monthParams(viewMonth);
+    if (!params.chargeList) return;
+    const skip = new Set(monthEntry(viewMonth).skipCharges);
+    $('#month-charges-month').textContent = monthLabel(viewMonth);
+    $('#month-charges-list').innerHTML = params.chargeList.length
+      ? params.chargeList.map((c) => `
+          <label class="row">
+            <span class="main"><span class="name">${escapeHtml(c.name)}</span><span class="sub">${exact(round2(c.monthly))} par mois</span></span>
+            <input type="checkbox" class="switch" data-month-charge="${escapeHtml(c.id)}" data-monthly="${c.monthly}" aria-label="${escapeHtml(c.name)}" ${skip.has(c.id) ? '' : 'checked'}>
+          </label>`).join('')
+      : `<div class="empty">Aucune charge renseignée. Ajoute-les dans Réglages.</div>`;
+    updateMonthChargesTotal();
+    openSheet('#sheet-month-charges');
+  }
+
+  function updateMonthChargesTotal() {
+    const total = [...document.querySelectorAll('[data-month-charge]')]
+      .filter((input) => input.checked).reduce((sum, input) => sum + Number(input.dataset.monthly), 0);
+    $('#month-charges-total').textContent = minus(total);
+  }
+
+  function saveMonthCharges() {
+    const skipCharges = [...document.querySelectorAll('[data-month-charge]')]
+      .filter((input) => !input.checked).map((input) => input.dataset.monthCharge);
+    setMonthEntry(viewMonth, { skipCharges });
+    if (!save()) return;
+    closeSheets();
+    render();
+    toast(`Charges enregistrées · ${monthLabel(viewMonth)}`);
   }
 
   function deleteTransfer() {
@@ -949,8 +1149,10 @@
       renderMonth();
       return showTab('month');
     }
-    if ('editMonth' in t.dataset) return openMonth();
+    if ('editMonth' in t.dataset) return openMonth(t.dataset.editMonth);
     if ('saveMonth' in t.dataset) return saveMonth();
+    if ('monthCharges' in t.dataset) return openMonthCharges();
+    if ('saveMonthCharges' in t.dataset) return saveMonthCharges();
     if ('addTransfer' in t.dataset) return openTransfer(null);
     if (t.dataset.transfer) return openTransfer(t.dataset.transfer);
     if ('saveTransfer' in t.dataset) return saveTransfer();
@@ -963,7 +1165,10 @@
   });
 
   $('#month-amount').addEventListener('input', () => { $('#month-error').hidden = true; updateMonthPreview(); });
-  $('#transfer-amount').addEventListener('input', () => { $('#transfer-error').hidden = true; });
+  $('#month-share').addEventListener('input', () => { $('#month-error').hidden = true; updateMonthPreview(); });
+  $('#transfer-amount').addEventListener('input', () => { $('#transfer-error').hidden = true; updateTransferPreview(); });
+  $('#transfer-date').addEventListener('change', updateTransferPreview);
+  $('#sheet-month-charges').addEventListener('change', updateMonthChargesTotal);
   $('#transfer-delete').addEventListener('click', deleteTransfer);
   $('#screen-month').addEventListener('change', (e) => { if ('reserveToggle' in e.target.dataset) toggleReserve(e.target); });
   $('#charge-delete').addEventListener('click', deleteCharge);
