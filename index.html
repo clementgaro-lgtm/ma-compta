@@ -285,6 +285,33 @@
   </div>
 </div>
 
+<div class="sheet" id="sheet-debit" role="dialog" aria-modal="true" aria-labelledby="debit-title" hidden>
+  <div class="sheet-bar">
+    <button type="button" class="link" data-close>Annuler</button>
+    <h2 id="debit-title">Prélèvement</h2>
+    <button type="button" class="link strong" data-save-debit>Enregistrer</button>
+  </div>
+  <div class="sheet-body">
+    <div class="card">
+      <label class="row"><span>Organisme</span><input type="text" id="debit-name" autocomplete="off" placeholder="URSSAF"></label>
+      <label class="row"><span>Montant</span><input type="text" id="debit-amount" inputmode="decimal" autocomplete="off" placeholder="0 €"></label>
+      <label class="row"><span id="debit-date-label">Prélevé le</span><input type="date" id="debit-date"></label>
+    </div>
+    <div class="segmented" role="radiogroup" aria-label="Répétition">
+      <label><input type="radio" name="debit-repeat" value="once" checked>Une fois</label>
+      <label><input type="radio" name="debit-repeat" value="month">Mensuel</label>
+      <label><input type="radio" name="debit-repeat" value="quarter">Trimestriel</label>
+    </div>
+    <div class="card" id="debit-count-card">
+      <label class="row"><span>Nombre de prélèvements</span><input type="text" id="debit-count" inputmode="numeric" autocomplete="off" placeholder="12"></label>
+    </div>
+    <p class="error" id="debit-error" hidden></p>
+    <p class="foot" id="debit-preview" style="margin-top: -6px"></p>
+    <button type="button" class="primary" data-save-debit>Enregistrer</button>
+    <button type="button" class="danger-btn" id="debit-delete" hidden>Supprimer ce prélèvement</button>
+  </div>
+</div>
+
 <input type="file" id="import-file" accept="application/json,.json" hidden>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
@@ -296,6 +323,12 @@
     quarter: { divisor: 3, label: 'par trimestre' },
     year: { divisor: 12, label: 'par an' }
   };
+  const REPEAT = {
+    once: { step: 0, label: 'Une fois' },
+    month: { step: 1, label: 'Chaque mois', count: 12 },
+    quarter: { step: 3, label: 'Chaque trimestre', count: 4 }
+  };
+  const REMIND_DAYS = 5;
   const DEFAULT_CHARGES = [
     ['Prêt', false],
     ['Leasing voiture', false],
@@ -358,6 +391,8 @@
       months: {},
       transfers: [],
       closedMonths: {},
+      debits: [],
+      debitsDone: [],
       startedOn: null,
       lastBackup: null
     };
@@ -447,6 +482,15 @@
       }
       closedMonths[key] = closed;
     }
+    // Prélèvements URSSAF et CARCDSF : payés par la mise de côté, pas comptés dans les charges.
+    const debits = (Array.isArray(data.debits) ? data.debits : [])
+      .filter((d) => d && isDay(d.date) && Number(d.amount) > 0)
+      .map((d) => {
+        const repeat = REPEAT[d.repeat] ? d.repeat : 'once';
+        const count = repeat === 'once' ? 1 : Math.min(60, Math.max(1, Math.round(Number(d.count)) || 1));
+        return { id: d.id || uid(), name: String(d.name || 'Prélèvement'), amount: round2(Number(d.amount)), date: d.date, repeat, count };
+      });
+    const debitsDone = Array.isArray(data.debitsDone) ? data.debitsDone.filter((k) => typeof k === 'string') : [];
     return {
       version: 3,
       settings: { share: data.settings.share, reserve: data.settings.reserve },
@@ -454,6 +498,8 @@
       months,
       transfers,
       closedMonths,
+      debits,
+      debitsDone,
       startedOn: isDay(data.startedOn) ? data.startedOn : firstDates[0] || null,
       lastBackup: data.lastBackup || null
     };
@@ -572,6 +618,50 @@
     return { months: byMonth, transfers: byTransfer, advance };
   }
 
+  // ---------- Prélèvements ----------
+
+  function lastDayOf(year, monthIndex) { return new Date(year, monthIndex + 1, 0).getDate(); }
+
+  // Dates d'un prélèvement : le même jour chaque mois (ou trimestre), ou le dernier
+  // jour du mois si le premier tombe en fin de mois (31 janvier, 28 février, 31 mars...).
+  function debitDates(d) {
+    const step = REPEAT[d.repeat].step;
+    if (!step) return [d.date];
+    const first = parseKey(d.date);
+    const endOfMonth = first.getDate() === lastDayOf(first.getFullYear(), first.getMonth());
+    const dates = [];
+    for (let i = 0; i < d.count; i++) {
+      const target = new Date(first.getFullYear(), first.getMonth() + i * step, 1);
+      const last = lastDayOf(target.getFullYear(), target.getMonth());
+      target.setDate(endOfMonth ? last : Math.min(first.getDate(), last));
+      dates.push(dateKey(target));
+    }
+    return dates;
+  }
+
+  function debitOccurrences() {
+    return state.debits
+      .flatMap((d) => debitDates(d).map((date) => ({ key: `${d.id}|${date}`, id: d.id, name: d.name, amount: d.amount, date })))
+      .sort((a, b) => a.date.localeCompare(b.date));
+  }
+
+  // Prélèvements des prochains jours dont le virement n'est pas encore noté comme fait.
+  function debitReminders() {
+    const today = todayKey();
+    const done = new Set(state.debitsDone);
+    return debitOccurrences().filter((o) => {
+      const days = daysBetween(today, o.date);
+      return days >= 0 && days <= REMIND_DAYS && !done.has(o.key);
+    });
+  }
+
+  function whenText(key) {
+    const days = daysBetween(todayKey(), key);
+    if (days === 0) return "aujourd'hui";
+    if (days === 1) return 'demain';
+    return 'le ' + parseKey(key).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long' });
+  }
+
   function transfersReceivedIn(month) {
     return state.transfers.filter((t) => monthOf(t.date) === month).sort((a, b) => b.date.localeCompare(a.date));
   }
@@ -613,6 +703,8 @@
     const opts = withYear ? { month: 'long', year: 'numeric' } : { month: 'long' };
     return parseKey(month + '-01').toLocaleDateString('fr-FR', opts);
   }
+  // « de décembre », « d'octobre »
+  function ofMonth(name) { return (/^[aeiouy]/i.test(name) ? "d'" : 'de ') + name; }
   function shortDate(key) {
     return parseKey(key).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' });
   }
@@ -683,7 +775,7 @@
         : dates.length ? `Virement ${dates[0]}` : '';
       const name = monthName(viewMonth);
       gapHtml = `
-      <h2 class="section">Ta part ${/^[aeiouy]/i.test(name) ? "d'" : 'de '}${name}</h2>
+      <h2 class="section">Ta part ${ofMonth(name)}</h2>
       <div class="card">
         <div class="row"><span class="k">Ta part du mois</span><span class="v">${money(s.share)}</span></div>
         <div class="row"><span class="main"><span class="k">Déjà reçu pour ce mois</span>${paidBy ? `<span class="sub">${paidBy}</span>` : ''}</span><span class="v">${money(s.received)}</span></div>
@@ -703,12 +795,32 @@
         </button>`
       : `<div class="row"><span class="k">Charges fixes</span><span class="v">${minus(p.charges)}</span></div>`;
 
+    const reminderHtml = debitReminders().map((o) => `
+      <div class="banner">
+        <span><strong>${escapeHtml(o.name)} prélève ${exact(o.amount)} ${whenText(o.date)}.</strong><br>Pense à faire le virement sur le compte prélevé.</span>
+        <button type="button" data-debit-done="${escapeHtml(o.key)}">C'est fait</button>
+      </div>`).join('');
+
+    const today = todayKey();
+    const monthDebits = debitOccurrences().filter((o) => monthOf(o.date) === viewMonth);
+    const debitsHtml = monthDebits.length ? `
+      <h2 class="section">Prélèvements ${ofMonth(monthName(viewMonth))}</h2>
+      <div class="card">
+        ${monthDebits.map((o) => `
+          <div class="row">
+            <span class="main"><span class="name">${escapeHtml(o.name)}</span><span class="sub">${o.date <= today ? 'Prélevé' : 'Prévu'} le ${longDate(o.date)}</span></span>
+            <span class="v">${exact(o.amount)}</span>
+          </div>`).join('')}
+      </div>
+      <p class="foot">Payés par ta mise de côté : ils ne sont pas retirés de ton disponible.</p>` : '';
+
     $('#screen-month').innerHTML = `
       <div class="topbar">
         <button type="button" class="icon-btn" data-month-shift="-1" aria-label="Mois précédent">‹</button>
         <h1>${monthLabel(viewMonth)}</h1>
         <button type="button" class="icon-btn ${isCurrent ? 'invisible' : ''}" data-month-shift="1" aria-label="Mois suivant">›</button>
       </div>
+      ${reminderHtml}
       ${needsBackup() ? `<div class="banner"><span>C'est le moment de faire ta copie de secours.</span><button type="button" data-backup>Faire la copie</button></div>` : ''}
       <div class="card hero">
         <div class="label">Disponible pour toi${isCurrent ? ', à ce jour' : ''}</div>
@@ -730,6 +842,7 @@
         <div class="row total"><span class="k">Disponible</span><span class="v">${money(s.available)}</span></div>
       </div>
       ${s.skipped ? `<p class="foot">Ce mois-ci, ${money(s.skipped)} ne sont pas mis de côté. L'URSSAF, la CARCDSF et l'impôt restent dus.</p>` : ''}
+      ${debitsHtml}
       <h2 class="section">Virements reçus en ${monthName(viewMonth)}</h2>
       <div class="card">
         ${transferRows}
@@ -759,17 +872,36 @@
         }).join('')
       : `<div class="empty">Les mois apparaîtront ici dès ta première saisie.</div>`;
 
+    // Ce que la mise de côté a déjà payé, et ce qui l'attend.
+    let reserveRows = '';
+    const occurrences = debitOccurrences();
+    if (occurrences.length) {
+      const today = todayKey();
+      const debited = occurrences.filter((o) => o.date <= today).reduce((sum, o) => sum + o.amount, 0);
+      const upcoming = occurrences.filter((o) => o.date > today);
+      const next = upcoming[0];
+      reserveRows = `
+        <div class="row"><span class="k">Déjà prélevé</span><span class="v">${minus(debited)}</span></div>
+        <div class="row total"><span class="k">Reste de côté</span><span class="v" ${totals.reserve - debited < 0 ? 'style="color:var(--negative)"' : ''}>${money(totals.reserve - debited)}</span></div>
+        <div class="row"><span class="main"><span class="k">Prélèvements à venir</span>${next
+          ? `<span class="sub">Prochain : ${escapeHtml(next.name)}, ${exact(next.amount)} le ${longDate(next.date)}</span>` : ''}</span>
+          <span class="v">${money(upcoming.reduce((sum, o) => sum + o.amount, 0))}</span></div>`;
+    }
+
     $('#screen-history').innerHTML = `
       <h1>Historique</h1>
       <h2 class="section">Depuis le début</h2>
       <div class="card">
         <div class="row"><span class="k">Actes réalisés</span><span class="v">${money(totals.acts)}</span></div>
         <div class="row"><span class="k">Ta part</span><span class="v">${money(totals.share)}</span></div>
-        <div class="row total"><span class="k">Mis de côté</span><span class="v">${money(totals.reserve)}</span></div>
+        <div class="row ${reserveRows ? '' : 'total'}"><span class="k">Mis de côté</span><span class="v">${money(totals.reserve)}</span></div>
         ${totals.skipped ? `<div class="row todo"><span class="k">Pas encore mis de côté</span><span class="v">${money(totals.skipped)}</span></div>` : ''}
+        ${reserveRows}
       </div>
       <p class="foot">Le montant mis de côté sert à payer l'URSSAF, la CARCDSF et l'impôt : il doit rester sur le compte.${totals.skipped
         ? " Les mois sans mise de côté laissent une somme à prévoir, car ces cotisations et l'impôt restent dus."
+        : ''}${reserveRows
+        ? " Les deux premières années, l'URSSAF et la CARCDSF appellent des forfaits, puis recalculent sur tes vrais revenus : ce qui reste de côté sert aussi à ces rattrapages."
         : ''}</p>
       ${state.transfers.length ? `
       <h2 class="section">Virements depuis le début</h2>
@@ -794,6 +926,18 @@
         </button>`;
     }).join('');
 
+    const debitRows = [...state.debits].sort((a, b) => a.date.localeCompare(b.date)).map((d) => {
+      const dates = debitDates(d);
+      const detail = d.repeat === 'once'
+        ? `Le ${longDate(d.date)}`
+        : `${REPEAT[d.repeat].label}, ${d.count} fois · du ${shortDate(dates[0])} ${dates[0].slice(0, 4)} au ${shortDate(dates[dates.length - 1])} ${dates[dates.length - 1].slice(0, 4)}`;
+      return `
+        <button type="button" class="row tap" data-debit="${d.id}">
+          <span class="main"><span class="name">${escapeHtml(d.name)}</span><span class="sub">${detail}</span></span>
+          <span class="end"><span class="v">${exact(d.amount)}</span><span class="chev">›</span></span>
+        </button>`;
+    }).join('');
+
     $('#screen-settings').innerHTML = `
       <h1>Réglages</h1>
       <h2 class="section">Calcul</h2>
@@ -801,13 +945,19 @@
         <label class="row"><span>Ta part</span><span class="pct"><input type="text" inputmode="decimal" data-setting="share" value="${percent(state.settings.share)}"> %</span></label>
         <label class="row"><span>Mise de côté</span><span class="pct"><input type="text" inputmode="decimal" data-setting="reserve" value="${percent(state.settings.reserve)}"> %</span></label>
       </div>
-      <p class="foot">Ta part s'applique à tous les mois. Si un mois est différent, change-la pour ce mois seulement depuis l'écran Mois. La mise de côté couvre l'URSSAF, la CARCDSF et l'impôt : ne les ajoute pas dans les charges. Tu peux la couper pour un mois depuis l'écran Mois.</p>
+      <p class="foot">Ta part s'applique à tous les mois. Si un mois est différent, change-la pour ce mois seulement depuis l'écran Mois. La mise de côté couvre l'URSSAF, la CARCDSF et l'impôt : ne les ajoute pas dans les charges, mais dans Prélèvements, plus bas. Tu peux la couper pour un mois depuis l'écran Mois.</p>
       <h2 class="section">Charges · ${money(chargesMonthly())} par mois</h2>
       <div class="card">
         ${chargeRows}
         <button type="button" class="row tap" data-new-charge><span class="add">Ajouter une charge</span></button>
       </div>
       <p class="foot">Le montant à droite est ce que la charge te coûte par mois. Pour retirer une charge d'un seul mois, décoche-la depuis l'écran Mois.</p>
+      <h2 class="section">Prélèvements URSSAF, CARCDSF</h2>
+      <div class="card">
+        ${debitRows}
+        <button type="button" class="row tap" data-new-debit><span class="add">Ajouter un prélèvement</span></button>
+      </div>
+      <p class="foot">Recopie les échéanciers de l'URSSAF et de la CARCDSF. Ta mise de côté les paie : ils ne comptent pas dans tes charges. ${REMIND_DAYS} jours avant chaque prélèvement, l'écran Mois te rappelle de faire le virement.</p>
       <h2 class="section">Copie de secours</h2>
       <div class="card">
         <button type="button" class="row tap" data-backup><span class="add">Faire une copie de secours</span></button>
@@ -1071,6 +1221,102 @@
     toast('Charge supprimée');
   }
 
+  // ---------- Prélèvements URSSAF, CARCDSF ----------
+
+  let editingDebit = null;
+  let debitRepeatShown = 'once';
+
+  function openDebit(id) {
+    const debit = state.debits.find((d) => d.id === id);
+    editingDebit = debit ? debit.id : null;
+        $('#debit-name').value = debit ? debit.name : '';
+    $('#debit-amount').value = debit ? String(debit.amount).replace('.', ',') : '';
+    $('#debit-date').value = debit ? debit.date : '';
+    document.querySelector(`input[name="debit-repeat"][value="${debit ? debit.repeat : 'once'}"]`).checked = true;
+    $('#debit-count').value = debit && debit.repeat !== 'once' ? String(debit.count) : '';
+    debitRepeatShown = debit ? debit.repeat : 'once';
+    $('#debit-delete').hidden = !debit;
+    $('#debit-error').hidden = true;
+    updateDebitForm();
+    openSheet('#sheet-debit');
+    (debit ? $('#debit-amount') : $('#debit-name')).focus();
+  }
+
+  function readDebitForm() {
+    const repeat = document.querySelector('input[name="debit-repeat"]:checked').value;
+    const countText = $('#debit-count').value.trim();
+    return {
+      name: $('#debit-name').value.trim(),
+      amount: parseAmount($('#debit-amount').value),
+      date: $('#debit-date').value,
+      repeat,
+      count: repeat === 'once' ? 1 : (/^\d+$/.test(countText) ? Number(countText) : NaN)
+    };
+  }
+
+  function updateDebitForm() {
+    const repeat = document.querySelector('input[name="debit-repeat"]:checked').value;
+    const repeating = repeat !== 'once';
+    // Au changement de rythme seulement : 12 fois par mois, 4 par trimestre, sauf nombre déjà choisi.
+    if (repeat !== debitRepeatShown) {
+      const count = $('#debit-count').value.trim();
+      const previousDefault = REPEAT[debitRepeatShown].count;
+      if (repeating && (!count || count === String(previousDefault))) $('#debit-count').value = String(REPEAT[repeat].count);
+      debitRepeatShown = repeat;
+    }
+    $('#debit-count-card').hidden = !repeating;
+    $('#debit-date-label').textContent = repeating ? 'Premier prélèvement' : 'Prélevé le';
+    const d = readDebitForm();
+    const preview = $('#debit-preview');
+    if (!isDay(d.date) || !Number.isFinite(d.amount) || d.amount <= 0) { preview.textContent = ''; return; }
+    if (!repeating) {
+      preview.textContent = `${REMIND_DAYS} jours avant, l'écran Mois te rappellera de faire le virement.`;
+      return;
+    }
+    if (!(d.count >= 1 && d.count <= 60)) { preview.textContent = ''; return; }
+    const dates = debitDates(d);
+    const first = parseKey(d.date);
+    const endOfMonth = first.getDate() === lastDayOf(first.getFullYear(), first.getMonth());
+    preview.textContent = `${d.count} prélèvement${d.count > 1 ? 's' : ''} de ${exact(d.amount)}, du ${longDate(dates[0])} au ${longDate(dates[dates.length - 1])} : ${exact(round2(d.amount * d.count))} en tout.`
+      + (endOfMonth && d.repeat === 'month' ? ' Toujours le dernier jour du mois.' : '');
+  }
+
+  function saveDebit() {
+    const d = readDebitForm();
+    const error = $('#debit-error');
+    if (!d.name) { error.textContent = "Donne le nom de l'organisme, par exemple URSSAF."; error.hidden = false; return; }
+    if (!Number.isFinite(d.amount) || d.amount <= 0) { error.textContent = 'Entre le montant prélevé, par exemple 450 ou 75,50.'; error.hidden = false; return; }
+    if (!isDay(d.date)) { error.textContent = 'Choisis la date du prélèvement.'; error.hidden = false; return; }
+    if (!(d.count >= 1 && d.count <= 60)) { error.textContent = 'Entre le nombre de prélèvements, par exemple 12.'; error.hidden = false; return; }
+    if (editingDebit) {
+      Object.assign(state.debits.find((x) => x.id === editingDebit), d);
+    } else {
+      state.debits.push({ id: uid(), ...d });
+    }
+    if (!save()) return;
+    closeSheets();
+    render();
+    toast('Prélèvement enregistré');
+  }
+
+  function deleteDebit() {
+    const debit = state.debits.find((d) => d.id === editingDebit);
+    if (!debit || !confirm(`Supprimer le prélèvement « ${debit.name} » ?`)) return;
+    state.debits = state.debits.filter((d) => d.id !== editingDebit);
+    state.debitsDone = state.debitsDone.filter((k) => !k.startsWith(editingDebit + '|'));
+    save();
+    closeSheets();
+    render();
+    toast('Prélèvement supprimé');
+  }
+
+  function markDebitDone(key) {
+    if (!state.debitsDone.includes(key)) state.debitsDone.push(key);
+    if (!save()) return;
+    renderMonth();
+    toast('Virement noté');
+  }
+
   function saveSetting(input) {
     const value = parseAmount(input.value);
     const key = input.dataset.setting;
@@ -1159,6 +1405,10 @@
     if (t.dataset.charge) return openCharge(t.dataset.charge);
     if ('newCharge' in t.dataset) return openCharge(null);
     if ('saveCharge' in t.dataset) return saveCharge();
+    if (t.dataset.debit) return openDebit(t.dataset.debit);
+    if ('newDebit' in t.dataset) return openDebit(null);
+    if ('saveDebit' in t.dataset) return saveDebit();
+    if (t.dataset.debitDone) return markDebitDone(t.dataset.debitDone);
     if ('close' in t.dataset) return closeSheets();
     if ('backup' in t.dataset) return backup();
     if ('restore' in t.dataset) return $('#import-file').click();
@@ -1173,6 +1423,10 @@
   $('#screen-month').addEventListener('change', (e) => { if ('reserveToggle' in e.target.dataset) toggleReserve(e.target); });
   $('#charge-delete').addEventListener('click', deleteCharge);
   $('#sheet-charge').addEventListener('input', () => { $('#charge-error').hidden = true; updateChargePreview(); });
+  $('#debit-delete').addEventListener('click', deleteDebit);
+  for (const type of ['input', 'change']) {
+    $('#sheet-debit').addEventListener(type, () => { $('#debit-error').hidden = true; updateDebitForm(); });
+  }
   $('#screen-settings').addEventListener('change', (e) => { if (e.target.dataset.setting) saveSetting(e.target); });
   $('#import-file').addEventListener('change', (e) => {
     const file = e.target.files[0];
@@ -1184,6 +1438,7 @@
     if (e.key === 'Enter' && !$('#sheet-month').hidden) saveMonth();
     if (e.key === 'Enter' && !$('#sheet-transfer').hidden) saveTransfer();
     if (e.key === 'Enter' && !$('#sheet-charge').hidden) saveCharge();
+    if (e.key === 'Enter' && !$('#sheet-debit').hidden) saveDebit();
   });
   // Retour sur l'appli restée ouverte en arrière-plan : si le mois a changé
   // entre-temps, on passe au nouveau mois au lieu de rester sur l'ancien.
